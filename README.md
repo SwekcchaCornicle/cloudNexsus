@@ -120,7 +120,7 @@ Vertex AI usage can incur charges. Review model availability, region support, qu
 
 ## Getting started
 
-The repository contains separately packaged services. Install and run each service from its own directory; a root-level unified dependency/launcher configuration is not currently present.
+The services are packaged independently. Use a separate terminal for each long-running API. There is no root-level unified installer or launcher.
 
 ### 1. Clone the repository
 
@@ -131,16 +131,11 @@ cd cloudNexsus
 
 ### 2. Download the documentation corpus
 
-The manifest is `scripts/document_manifest.json`. It lists source IDs, cloud providers, service names, and official documentation URLs.
-
-```bash
-python -m venv .venv
-```
-
-Activate the environment, then install the downloader dependency:
+The source manifest is `scripts/document_manifest.json`. It contains 45 entries: 15 AWS, 15 Azure, and 15 GCP documentation pages.
 
 **Windows CMD**
 ```cmd
+py -3.11 -m venv .venv
 .venv\Scripts\activate
 python -m pip install requests
 python scripts\download_documents.py
@@ -148,39 +143,76 @@ python scripts\download_documents.py
 
 **macOS / Linux**
 ```bash
+python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install requests
 python scripts/download_documents.py
 ```
 
-Downloaded pages are stored under `dataset/raw/<PROVIDER>/`; the download summary is written to `dataset/reports/download_report.json`.
+The downloader validates the manifest and restricts downloads to configured official documentation hosts. It uses retries and basic HTML validation, skips existing non-empty files, writes HTML beneath `dataset/raw/<PROVIDER>/`, and records results in `dataset/reports/download_report.json`.
 
-The downloader only permits HTTPS URLs from the configured official documentation host suffixes for AWS, Azure, and GCP. Existing non-empty files are skipped.
+The committed report is a snapshot: it records 44 successful downloads and one failure (the GCP API Gateway page returned 404 at the time of that run). Only three raw HTML sample files are currently tracked in `dataset/raw/`; rerun the downloader to retrieve the rest.
 
 ### 3. Run the ingestion service
 
-```bash
-cd services/extraction-service
-python -m venv .venv
-```
+The ingestion API accepts an HTML file upload; it does not crawl arbitrary URLs. It removes common page boilerplate, extracts headings and content blocks, and creates overlapping chunks. The default chunker uses a maximum of 600 words with 80 words of overlap. Token counts are approximate whitespace-based counts.
 
 **Windows CMD**
 ```cmd
+cd services\ingestion-service
+py -3.11 -m venv .venv
 .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+uvicorn app.main:app --reload --port 8000
+```
+
+**macOS / Linux**
+```bash
+cd services/ingestion-service
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+uvicorn app.main:app --reload --port 8000
+```
+
+Keep this API running in its own terminal.
+
+- Health: `http://127.0.0.1:8000/health`
+- OpenAPI UI: `http://127.0.0.1:8000/docs`
+- Create ingestion job: `POST http://127.0.0.1:8000/api/v1/ingestion/jobs`
+- Read job result: `GET http://127.0.0.1:8000/api/v1/ingestion/jobs/{job_id}`
+
+The multipart fields are `file` (HTML), `provider` (`AWS`, `AZURE`, or `GCP`), `service_name`, and `source_url`. The MVP accepts HTML up to 5 MiB and stores original files, processed JSON, and job metadata under the service's local `data/` directory.
+
+### 4. Configure and run the extraction service
+
+Open a second terminal.
+
+**Windows CMD**
+```cmd
+cd services\extraction-service
+py -3.11 -m venv .venv
+.venv\Scripts\activate
+python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 copy .env.example .env
 ```
 
 **macOS / Linux**
 ```bash
+cd services/extraction-service
+python3.11 -m venv .venv
 source .venv/bin/activate
+python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-For local mock mode, keep `EXTRACTION_MODE=local`. This mode is useful for API and flow testing; its vectors are deterministic test values, **not semantic embeddings suitable for a production index**.
+For local API/testing mode, keep `EXTRACTION_MODE=local`. Its deterministic test vectors are **not semantic embeddings** and must not be used in a production vector index.
 
-For Vertex mode, set the relevant values in `.env`:
+For Vertex mode, configure `.env`:
 
 ```dotenv
 EXTRACTION_MODE=vertex
@@ -192,7 +224,7 @@ EMBEDDING_DIMENSIONS=1024
 APP_DATA_DIR=data
 ```
 
-Authenticate with Google Cloud ADC (do not place access tokens or service-account private keys in the README or commit them):
+Authenticate using Google Cloud Application Default Credentials (ADC):
 
 ```bash
 gcloud auth login
@@ -201,7 +233,7 @@ gcloud config set project YOUR_GOOGLE_CLOUD_PROJECT_ID
 gcloud auth application-default set-quota-project YOUR_GOOGLE_CLOUD_PROJECT_ID
 ```
 
-Ensure Vertex AI is enabled and the identity has the required permissions. Verify the model IDs and region against the models enabled for your project.
+Enable Vertex AI and grant the required permissions. Confirm the model IDs, region support, quotas, and pricing for your project before processing a large corpus. Vertex calls may incur charges.
 
 Run tests and start the API:
 
@@ -210,23 +242,19 @@ pytest -v
 uvicorn app.main:app --reload --port 8001
 ```
 
-Useful endpoints:
-
 - Health: `http://127.0.0.1:8001/health`
 - OpenAPI UI: `http://127.0.0.1:8001/docs`
-- Extraction endpoint: `POST http://127.0.0.1:8001/api/v1/extractions`
+- Extract: `POST http://127.0.0.1:8001/api/v1/extractions`
 
-The extraction endpoint expects an ingestion artifact matching the `IngestionArtifact` Pydantic schema. It processes each chunk, creates an embedding, extracts knowledge, validates relationship evidence against source text, and writes an extraction JSON artifact beneath the configured data directory.
+The endpoint expects an ingestion artifact that matches the `IngestionArtifact` Pydantic schema. It embeds each chunk, extracts structured cloud entities and relationships, checks that relationship evidence occurs in the source chunk, and writes an extraction JSON file to `data/extracted/<document_id>/extraction.json`.
 
-### 5. Import extracted artifacts into Neo4j
-
-The retrieval service reads the imported graph using the configured vector index and the Neo4j full-text index named `chunk_content_fulltext`. Its Neo4j account only needs read access. See the index setup in the previous section and [Neo4j expectations](services/retrieval-service/docs/NEO4J_EXPECTATIONS.md).
+The extraction provider factory also retains optional AWS Bedrock adapters. The checked-in `.env.example` defaults to local mode; use the Vertex settings above to run with Gemini.
 
 ### 5. Import extracted artifacts into Neo4j
 
-The extraction API writes `data/extracted/<document_id>/extraction.json`; it does **not** persist that artifact automatically. The repository includes `services/extraction-service/import_artifact.py` and `GraphRepository` for this step.
+The extraction API writes JSON locally; it does **not** automatically write to Neo4j. Use `services/extraction-service/import_artifact.py` to persist an extraction artifact.
 
-In the extraction service's `.env`, add the Neo4j settings (these are not currently present in `.env.example`):
+Add these settings to `services/extraction-service/.env`:
 
 ```dotenv
 NEO4J_URI=neo4j+s://YOUR_NEO4J_INSTANCE
@@ -235,21 +263,21 @@ NEO4J_PASSWORD=YOUR_NEO4J_PASSWORD
 NEO4J_DATABASE=neo4j
 ```
 
-The extraction service's `pyproject.toml` does not currently declare the Neo4j Python driver, although the importer imports it. Install it in the extraction service environment:
+The extraction service's `pyproject.toml` does not currently declare the Neo4j Python driver, although the importer uses it. Install it in the extraction service's virtual environment:
 
 ```bash
 python -m pip install neo4j
 ```
 
-From `services/extraction-service/`, import each extraction artifact:
+From `services/extraction-service/`, run the importer for each generated artifact:
 
 ```bash
 python import_artifact.py "data/extracted/<document_id>/extraction.json"
 ```
 
-The importer validates required fields and embedding values, then writes `Document`, `Chunk`, and `Entity` nodes with `HAS_CHUNK` and `MENTIONS` relationships. Extracted entity relationships are stored as `RELATED_TO` edges with predicate, evidence, confidence, and source chunk ID. The repository uses `MERGE` so rerunning an import is designed to be idempotent.
+The importer validates artifact fields and 1024-dimensional embeddings, then writes `Document`, `Chunk`, and `Entity` nodes, `HAS_CHUNK` and `MENTIONS` edges, and evidence-backed `RELATED_TO` edges. The repository uses Cypher `MERGE` operations so re-importing the same artifact is designed to be idempotent.
 
-Before starting retrieval, make sure the Neo4j database contains imported graph data and these indexes. Run in Neo4j Browser (on a Neo4j version that supports this vector-index syntax):
+Create the indexes expected by retrieval in Neo4j Browser (use a Neo4j version that supports this vector-index syntax):
 
 ```cypher
 CREATE VECTOR INDEX chunk_embedding_index IF NOT EXISTS
@@ -266,30 +294,35 @@ SHOW VECTOR INDEXES;
 SHOW FULLTEXT INDEXES;
 ```
 
-Wait until the vector index state is `ONLINE`. The vector index must target `Chunk.embedding`, use 1024 dimensions, and use cosine similarity. The full-text index must target `Chunk.content`.
+Wait until the vector index is `ONLINE`. It must target `Chunk.embedding`, use 1024 dimensions, and use cosine similarity. The full-text index must target `Chunk.content`. These names match the current retrieval configuration.
 
-Do not mix local mock embeddings and Vertex embeddings in the same semantic index. Import artifacts produced with the same embedding model and dimensionality used by the retrieval service.
+Do not mix local mock vectors and Vertex vectors in the same semantic index. Document embeddings and query embeddings must use a compatible model and the same dimensions.
 
 ### 6. Configure and run the retrieval service
 
-```bash
-cd services/retrieval-service
-python -m venv .venv
-```
+Open a third terminal.
 
 **Windows CMD**
 ```cmd
+cd services\retrieval-service
+py -3.11 -m venv .venv
 .venv\Scripts\activate
+python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
+copy .env.example .env
 ```
 
 **macOS / Linux**
 ```bash
+cd services/retrieval-service
+python3.11 -m venv .venv
 source .venv/bin/activate
+python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
+cp .env.example .env
 ```
 
-Create a `.env` file in `services/retrieval-service/` with the connection details:
+Configure the retrieval service's `.env`:
 
 ```dotenv
 EMBEDDING_MODE=vertex
@@ -308,28 +341,49 @@ DEFAULT_TOP_K=5
 MAX_TOP_K=20
 ```
 
-Start the retrieval API:
+Authenticate this environment with Google Cloud ADC as shown in the extraction-service step. Prefer a read-only Neo4j user for retrieval.
+
+Start the API:
 
 ```bash
 uvicorn app.main:app --reload --port 8002
 ```
 
-Useful endpoints:
-
 - Health: `http://127.0.0.1:8002/health`
 - OpenAPI UI: `http://127.0.0.1:8002/docs`
-- Query endpoint: `POST http://127.0.0.1:8002/api/v1/retrieval/query`
+- Query: `POST http://127.0.0.1:8002/api/v1/retrieval/query`
 
-Example request (confirm exact required/optional schema fields in the service's OpenAPI docs):
+Example request:
 
 ```json
 {
   "question": "How does AWS Lambda handle asynchronous invocation retries?",
+  "provider": "AWS",
   "top_k": 5
 }
 ```
 
-The response contains ranked chunks, source metadata, retrieval scores/sources, entities, and graph relationships. It is retrieval context, not a synthesized answer.
+Supported provider filters are `AWS`, `AZURE`, and `GCP`. The response contains ranked chunks, source metadata, retrieval scores/sources, entities, and graph relationships. It is evidence/context, not a synthesized answer.
+
+## Corpus pipeline scripts
+
+| Script | Purpose |
+|---|---|
+| `scripts/document_manifest.json` | Source-of-truth list of 45 documentation pages |
+| `scripts/download_documents.py` | Downloads manifest pages and writes `download_report.json` |
+| `scripts/run_corpus_pipeline.py` | Calls ingestion and extraction APIs and records per-document state |
+| `scripts/generate_pipeline_report.py` | Prints a report from `corpus_pipeline_report.json` |
+
+With the ingestion API on port 8000 and extraction API on port 8001, run this from the repository root in an environment with Requests installed:
+
+```bash
+python -m pip install requests
+python scripts/run_corpus_pipeline.py
+```
+
+The runner checks both health endpoints, submits each document to ingestion and then extraction, and writes `dataset/reports/ingestion_extraction_state.json`. It currently skips the first manifest entry because the code treats it as already tested. It does **not** invoke the Neo4j importer; import the generated extraction JSON artifacts separately using the command in the previous step.
+
+The report helper currently reads `dataset/reports/corpus_pipeline_report.json`, which is not the state filename written by `run_corpus_pipeline.py`. The two scripts do not yet form a fully connected reporting workflow.
 
 ## Retrieval strategy
 
@@ -391,7 +445,6 @@ The retrieval service includes tests for retrieval schemas, BM25 behavior, RRF r
 
 This README intentionally distinguishes repository code from the target architecture:
 
-- The top-level README was previously a placeholder; this document describes the code currently visible in the repository.
 - The extraction service's documented artifact store is local filesystem storage. Its endpoint does not itself write to Neo4j.
 - The retrieval service requires a populated Neo4j database and pre-created vector/full-text indexes. It does not ingest documents.
 - Retrieval returns evidence/context. A dedicated answer-generation layer is not implemented in the retrieval endpoint.
@@ -408,7 +461,9 @@ This README intentionally distinguishes repository code from the target architec
 ## Architecture and service documentation
 
 - [Ingestion service README](services/ingestion-service/README.md)
+- [Ingestion service README](services/ingestion-service/README.md)
 - [Extraction service README](services/extraction-service/README.md)
+- [Retrieval service README](services/retrieval-service/README.md)
 - [Retrieval service README](services/retrieval-service/README.md)
 - [Retrieval function flow](services/retrieval-service/docs/FUNCTION_FLOW.md)
 - [Retrieval Neo4j expectations](services/retrieval-service/docs/NEO4J_EXPECTATIONS.md)
