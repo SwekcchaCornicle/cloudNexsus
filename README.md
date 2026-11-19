@@ -14,7 +14,7 @@ At a high level:
 2. Submit source HTML to the ingestion API, which is responsible for producing normalized document chunks.
 3. Send the ingestion artifact to the extraction API.
 4. Generate embeddings and extract entities/relationships from each chunk using Google Vertex AI.
-5. Persist extracted artifacts locally in the current extraction implementation; graph/vector persistence is a separate integration step in the repository's evolving pipeline.
+5. Save the extraction result as a local JSON artifact, then explicitly import it into Neo4j with `services/extraction-service/import_artifact.py`.
 6. Retrieve evidence using semantic vector search and keyword search, combine rankings with Reciprocal Rank Fusion, and enrich results with knowledge-graph relationships.
 
 The retrieval API returns **evidence and context**. It does not currently generate a final natural-language answer.
@@ -35,7 +35,7 @@ flowchart TD
     I --> K[Chunk vectors]
     J --> L[Extraction artifact]
     K --> L
-    L --> M[Graph / vector persistence integration]
+    L --> M[import_artifact.py]
     M --> N[(Neo4j)]
     Q[User question] --> R[Retrieval API]
     R --> S[Vertex query embedding]
@@ -50,7 +50,7 @@ flowchart TD
     W --> X[Ranked evidence response]
 ```
 
-The diagram represents the intended end-to-end flow. In particular, graph/vector persistence should be configured and run before retrieval; the extraction service's documented default currently writes JSON artifacts to local disk.
+The ingestion and extraction services write artifacts to local disk. Neo4j persistence is a separate, explicit importer step; the extraction API does not automatically invoke it. Retrieval requires the imported graph plus pre-created vector and full-text indexes.
 
 ## Repository layout
 
@@ -82,9 +82,11 @@ cloudNexsus/
 | Component | Responsibility | Current notes |
 |---|---|---|
 | Corpus downloader | Downloads official documentation HTML using the manifest | Includes host validation, retries, basic HTML validation, and a JSON report |
-| Ingestion service | Accepts HTML and creates normalized chunks/artifacts | Used by the corpus runner; inspect its service README/config before running |
-| Extraction service | Embeds chunks and extracts structured knowledge | FastAPI; supports local test mode, Vertex mode, and optional legacy AWS adapters |
-| Persistence/import integration | Loads extracted knowledge and vectors into Neo4j | Required before the retrieval service can return corpus results |
+| Ingestion service | Accepts HTML and creates normalized chunks/artifacts | FastAPI; 5 MiB upload limit; local raw/processed/job artifacts; 600-word chunks with 80-word overlap by default |
+| Extraction service | Embeds chunks and extracts structured knowledge | FastAPI; local test mode, Vertex mode, and optional AWS Bedrock adapters; writes extraction JSON locally |
+| Neo4j importer | Loads extraction artifacts into the graph | `GraphRepository` uses `MERGE` for repeatable document/chunk/entity/relationship writes; validates 1024-D embeddings |
+| Retrieval service | Finds relevant chunks and expands graph context | FastAPI; Vertex query embeddings + Neo4j vector/full-text/graph queries + RRF |
+| Document service | Reserved service directory | The inspected files are empty placeholders; it is not the active ingestion service |
 | Retrieval service | Finds relevant chunks and expands graph context | FastAPI; Vertex embeddings + Neo4j vector/full-text/graph queries + RRF |
 | Reports | Stores download and corpus processing status | JSON reports under `dataset/reports/` |
 
@@ -155,7 +157,7 @@ Downloaded pages are stored under `dataset/raw/<PROVIDER>/`; the download summar
 
 The downloader only permits HTTPS URLs from the configured official documentation host suffixes for AWS, Azure, and GCP. Existing non-empty files are skipped.
 
-### 3. Configure and run the extraction service
+### 3. Run the ingestion service
 
 ```bash
 cd services/extraction-service
@@ -216,22 +218,59 @@ Useful endpoints:
 
 The extraction endpoint expects an ingestion artifact matching the `IngestionArtifact` Pydantic schema. It processes each chunk, creates an embedding, extracts knowledge, validates relationship evidence against source text, and writes an extraction JSON artifact beneath the configured data directory.
 
-### 4. Populate Neo4j before retrieval
+### 5. Import extracted artifacts into Neo4j
 
-The retrieval service expects the database to already contain the graph and chunk data produced by the project's persistence/import workflow. It uses the configured vector index and the Neo4j full-text index named `chunk_content_fulltext`.
+The retrieval service reads the imported graph using the configured vector index and the Neo4j full-text index named `chunk_content_fulltext`. Its Neo4j account only needs read access. See the index setup in the previous section and [Neo4j expectations](services/retrieval-service/docs/NEO4J_EXPECTATIONS.md).
 
-Before starting retrieval, make sure that:
+### 5. Import extracted artifacts into Neo4j
 
-- Chunk nodes and their content/metadata are present.
-- Chunk embedding vectors use the configured model and exactly 1024 dimensions.
-- The vector index configured by `VECTOR_INDEX_NAME` exists and targets the correct embedding property.
-- The full-text index `chunk_content_fulltext` exists and indexes chunk content.
-- Entity and relationship nodes/edges use the properties expected by the retrieval queries.
-- The Neo4j credentials have read access to the target database.
+The extraction API writes `data/extracted/<document_id>/extraction.json`; it does **not** persist that artifact automatically. The repository includes `services/extraction-service/import_artifact.py` and `GraphRepository` for this step.
 
-Do not mix local mock embeddings and Vertex embeddings in the same semantic index.
+In the extraction service's `.env`, add the Neo4j settings (these are not currently present in `.env.example`):
 
-### 5. Configure and run the retrieval service
+```dotenv
+NEO4J_URI=neo4j+s://YOUR_NEO4J_INSTANCE
+NEO4J_USERNAME=neo4j
+NEO4J_PASSWORD=YOUR_NEO4J_PASSWORD
+NEO4J_DATABASE=neo4j
+```
+
+The extraction service's `pyproject.toml` does not currently declare the Neo4j Python driver, although the importer imports it. Install it in the extraction service environment:
+
+```bash
+python -m pip install neo4j
+```
+
+From `services/extraction-service/`, import each extraction artifact:
+
+```bash
+python import_artifact.py "data/extracted/<document_id>/extraction.json"
+```
+
+The importer validates required fields and embedding values, then writes `Document`, `Chunk`, and `Entity` nodes with `HAS_CHUNK` and `MENTIONS` relationships. Extracted entity relationships are stored as `RELATED_TO` edges with predicate, evidence, confidence, and source chunk ID. The repository uses `MERGE` so rerunning an import is designed to be idempotent.
+
+Before starting retrieval, make sure the Neo4j database contains imported graph data and these indexes. Run in Neo4j Browser (on a Neo4j version that supports this vector-index syntax):
+
+```cypher
+CREATE VECTOR INDEX chunk_embedding_index IF NOT EXISTS
+FOR (c:Chunk) ON (c.embedding)
+OPTIONS {indexConfig: {
+  `vector.dimensions`: 1024,
+  `vector.similarity_function`: 'cosine'
+}};
+
+CREATE FULLTEXT INDEX chunk_content_fulltext IF NOT EXISTS
+FOR (c:Chunk) ON EACH [c.content];
+
+SHOW VECTOR INDEXES;
+SHOW FULLTEXT INDEXES;
+```
+
+Wait until the vector index state is `ONLINE`. The vector index must target `Chunk.embedding`, use 1024 dimensions, and use cosine similarity. The full-text index must target `Chunk.content`.
+
+Do not mix local mock embeddings and Vertex embeddings in the same semantic index. Import artifacts produced with the same embedding model and dimensionality used by the retrieval service.
+
+### 6. Configure and run the retrieval service
 
 ```bash
 cd services/retrieval-service
@@ -322,7 +361,9 @@ The corpus runner currently expects:
 - Ingestion route `POST /api/v1/ingestion/jobs`.
 - Health routes at `/health` on both services.
 
-Start the ingestion and extraction services before running the corpus runner. The runner maintains `dataset/reports/ingestion_extraction_state.json` so completed documents can be skipped on a subsequent run. Review the script before batch execution: it currently skips the first manifest entry, which is treated in code as already tested.
+Start the ingestion service on port 8000 and the extraction service on port 8001 in separate terminals. From the repository root, install Requests in the environment used to run the script, then execute `python scripts/run_corpus_pipeline.py`. The runner maintains `dataset/reports/ingestion_extraction_state.json` so completed documents can be skipped on a subsequent run. It does **not** run the Neo4j importer; import the resulting extraction JSON artifacts separately. Review the script before batch execution: it currently skips the first manifest entry, which is treated in code as already tested.
+
+The report helper `scripts/generate_pipeline_report.py` reads `dataset/reports/corpus_pipeline_report.json`, while the current corpus runner writes `ingestion_extraction_state.json`. These scripts therefore do not currently form one fully connected reporting workflow.
 
 ## Tests
 
@@ -355,13 +396,20 @@ This README intentionally distinguishes repository code from the target architec
 - The retrieval service requires a populated Neo4j database and pre-created vector/full-text indexes. It does not ingest documents.
 - Retrieval returns evidence/context. A dedicated answer-generation layer is not implemented in the retrieval endpoint.
 - The root `pyproject.toml` and the `document-service` files are currently empty in the inspected revision. Do not use them as install/run instructions.
-- The corpus runner expects an ingestion service on port 8000; make sure its implementation and configuration are present before running the full pipeline.
+- The ingestion and extraction services use local filesystem artifact stores. The Neo4j importer is a separate command and must be run for each extracted document.
+- The extraction importer needs the `neo4j` Python package and `NEO4J_*` environment variables, but these are not currently declared in the extraction service's dependency list or example environment file.
+- The root `pyproject.toml` and the `document-service` files are currently empty in the inspected revision; the implemented HTML ingestion service is `services/ingestion-service`.
+- The corpus runner skips the first manifest record and does not import artifacts into Neo4j. The report helper currently expects a different report filename from the one written by the corpus runner.
+- The manifest contains 45 documents (15 each for AWS, Azure, and GCP). The committed download report snapshot records 44 successful downloads and one failure; only three raw HTML sample files are currently tracked under `dataset/raw/`.
+- Several generated Python cache files and package `egg-info` directories are tracked. They should generally be excluded from source control.
 - The architecture and requirements markdown files are currently skeletal placeholders; service-level code and READMEs provide more actionable details.
 - Production concerns such as durable job orchestration, retries with backoff across every stage, idempotent writes, concurrency limits, secrets management, tracing/metrics, and deployment automation need further work.
 
 ## Architecture and service documentation
 
+- [Ingestion service README](services/ingestion-service/README.md)
 - [Extraction service README](services/extraction-service/README.md)
+- [Retrieval service README](services/retrieval-service/README.md)
 - [Retrieval function flow](services/retrieval-service/docs/FUNCTION_FLOW.md)
 - [Retrieval Neo4j expectations](services/retrieval-service/docs/NEO4J_EXPECTATIONS.md)
 - [Architecture docs](docs/architecture/)
