@@ -399,26 +399,6 @@ This approach balances semantically related passages with exact technical terms 
 
 A lexical-overlap reranking helper also exists in the retrieval codebase. Its source describes it as a simple baseline, not a trained cross-encoder. Do not describe it as a production neural reranker.
 
-## Corpus pipeline scripts
-
-| Script | Purpose |
-|---|---|
-| `scripts/download_documents.py` | Downloads all documents in the manifest and writes `download_report.json` |
-| `scripts/run_corpus_pipeline.py` | Calls the local ingestion and extraction APIs for manifest documents, tracks completed/failed IDs, and writes state |
-| `scripts/generate_pipeline_report.py` | Prints a summary from `dataset/reports/corpus_pipeline_report.json` |
-| `scripts/document_manifest.json` | Source-of-truth list for the documentation corpus |
-
-The corpus runner currently expects:
-
-- Ingestion API at `http://127.0.0.1:8000`.
-- Extraction API at `http://127.0.0.1:8001`.
-- Ingestion route `POST /api/v1/ingestion/jobs`.
-- Health routes at `/health` on both services.
-
-Start the ingestion service on port 8000 and the extraction service on port 8001 in separate terminals. From the repository root, install Requests in the environment used to run the script, then execute `python scripts/run_corpus_pipeline.py`. The runner maintains `dataset/reports/ingestion_extraction_state.json` so completed documents can be skipped on a subsequent run. It does **not** run the Neo4j importer; import the resulting extraction JSON artifacts separately. Review the script before batch execution: it currently skips the first manifest entry, which is treated in code as already tested.
-
-The report helper `scripts/generate_pipeline_report.py` reads `dataset/reports/corpus_pipeline_report.json`, while the current corpus runner writes `ingestion_extraction_state.json`. These scripts therefore do not currently form one fully connected reporting workflow.
-
 ## Tests
 
 Run tests within each packaged service directory:
@@ -448,7 +428,6 @@ This README intentionally distinguishes repository code from the target architec
 - The extraction service's documented artifact store is local filesystem storage. Its endpoint does not itself write to Neo4j.
 - The retrieval service requires a populated Neo4j database and pre-created vector/full-text indexes. It does not ingest documents.
 - Retrieval returns evidence/context. A dedicated answer-generation layer is not implemented in the retrieval endpoint.
-- The root `pyproject.toml` and the `document-service` files are currently empty in the inspected revision. Do not use them as install/run instructions.
 - The ingestion and extraction services use local filesystem artifact stores. The Neo4j importer is a separate command and must be run for each extracted document.
 - The extraction importer needs the `neo4j` Python package and `NEO4J_*` environment variables, but these are not currently declared in the extraction service's dependency list or example environment file.
 - The root `pyproject.toml` and the `document-service` files are currently empty in the inspected revision; the implemented HTML ingestion service is `services/ingestion-service`.
@@ -461,9 +440,7 @@ This README intentionally distinguishes repository code from the target architec
 ## Architecture and service documentation
 
 - [Ingestion service README](services/ingestion-service/README.md)
-- [Ingestion service README](services/ingestion-service/README.md)
 - [Extraction service README](services/extraction-service/README.md)
-- [Retrieval service README](services/retrieval-service/README.md)
 - [Retrieval service README](services/retrieval-service/README.md)
 - [Retrieval function flow](services/retrieval-service/docs/FUNCTION_FLOW.md)
 - [Retrieval Neo4j expectations](services/retrieval-service/docs/NEO4J_EXPECTATIONS.md)
